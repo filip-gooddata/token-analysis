@@ -2062,6 +2062,7 @@ def parse_claude(path, is_sub):
     deferred_sizes = {}
     events = []
     done = set()
+    call_ids = {}
     for i, o in enumerate(recs):
         t = o.get('type')
         m = o.get('message') or {}
@@ -2116,13 +2117,15 @@ def parse_claude(path, is_sub):
                 srv, tl = tool_key(c.get('name'))
                 outs.append((call_path(srv, tl), len(json.dumps(c.get('input') or {})) + len(c.get('name') or ''), 0)
                             + cmd_label_for(srv, tl, c.get('input')))
+        if m.get('id') or o.get('requestId') or o.get('uuid'):
+            call_ids[len(events)] = key
         events.append(('C', ts_epoch(ts), model_id(raw_model), inp + cw + cr, cr, cw5, cw1, out, None, outs, 'claude'))
         st.inc('calls')
     if role is None:
         role = 'native' if is_sub else 'top'
     st.pop('_last_tools', None)
     st.pop('_compacted', None)
-    return {'src': 'claude', 'role': role, 'events': events}, st
+    return {'src': 'claude', 'role': role, 'events': events, 'call_ids': call_ids}, st
 
 
 def claude_call_key(o, m, i):
@@ -2319,11 +2322,18 @@ def parse_codex(path):
     # token_usage_record is per response. Older rollouts only have token_count events; those are
     # used only when a file has no token_usage_record, so the two never add up.
     use_tc = not any(o.get('type') == 'token_usage_record' for o in recs)
+    call_ids = {}
+    native_parent = None
     tc_prev = [None]
     for o in recs:
         t = o.get('type')
         p = o.get('payload') or {}
         if t == 'session_meta':
+            source = p.get('source')
+            sub = source.get('subagent') if isinstance(source, dict) else None
+            spawn = sub.get('thread_spawn') if isinstance(sub, dict) else None
+            if isinstance(spawn, dict) and isinstance(spawn.get('parent_thread_id'), str):
+                native_parent = (spawn['parent_thread_id'], ts_epoch(o.get('timestamp')))
             bi = p.get('base_instructions')
             text = bi.get('text') if isinstance(bi, dict) else bi
             if isinstance(text, str) and text:
@@ -2350,13 +2360,15 @@ def parse_codex(path):
                 continue
             seen.add(rid)
             if _codex_call(p.get('usage') or {}, o, model, pending, events, st):
+                if rid:
+                    call_ids[len(events) - 1] = rid
                 pending = []
         elif t == 'event_msg' and use_tc and p.get('type') == 'token_count':
             u = _token_count_usage(p.get('info'), tc_prev, st)
             if u and _codex_call(u, o, model, pending, events, st):
                 st.inc('token_count_calls')
                 pending = []
-    return {'src': 'codex', 'role': role, 'events': events}, st
+    return {'src': 'codex', 'role': role, 'events': events, 'native_parent': native_parent, 'call_ids': call_ids}, st
 
 
 TC_FIELDS = ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens')
@@ -2635,6 +2647,135 @@ def split_share(fs, total):
     return out
 
 
+class WorkflowIndex:
+    """Map local native sessions to T3 agent intervals. Only labels and opaque indexes leave memory."""
+
+    def __init__(self, db):
+        self.executions = [['', ''], ['', '']]  # unknown, outside workflows
+        self.steps = defaultdict(list)
+        self.parents = {}
+        self.threads = defaultdict(set)
+        self.native_parents = {}
+        self.ids = {}
+        for thread, workflow, name, start, end, status in db.execute("""
+                SELECT thread_id, workflow, name, s.started_at, s.ended_at, s.status
+                FROM workflow_steps s JOIN workflow_runs USING(run_id)
+                WHERE kind='agent' AND thread_id IS NOT NULL AND environment_id IS NULL"""):
+            start, end = ts_epoch(start), ts_epoch(end)
+            if start is not None and (end is not None or status == 'running'):
+                self.steps[thread].append((start, end, (workflow, name)))
+        for thread, parent, created in db.execute("""
+                SELECT thread_id, json_extract(payload_json,'$.lineage.parentThreadId'), created_at
+                FROM orchestration_v2_projection_threads
+                WHERE json_extract(payload_json,'$.lineage.relationshipToParent')='subagent'"""):
+            self.parents[thread] = (parent, ts_epoch(created))
+        for thread, provider, native in db.execute("""
+                SELECT thread_id, provider, json_extract(payload_json,'$.nativeThreadRef.nativeId')
+                FROM orchestration_v2_projection_provider_threads
+                WHERE provider IN ('claudeAgent','codex')"""):
+            if isinstance(native, str) and native:
+                self.threads['claude' if provider == 'claudeAgent' else 'codex', native].add(thread)
+
+    def locate(self, session, ts):
+        seen = set()
+        while session not in self.threads and session in self.native_parents:
+            if session in seen:
+                return 0
+            seen.add(session)
+            session, ts = self.native_parents[session]
+        threads = self.threads.get(session, ())
+        if len(threads) != 1:
+            return 0
+        thread, = threads
+        while thread not in seen and ts is not None:
+            seen.add(thread)
+            if thread in self.steps:
+                matches = [(i, labels) for i, (start, end, labels) in enumerate(self.steps[thread])
+                           if start <= ts and (end is None or ts < end)]
+                if len(matches) == 1:
+                    i, labels = matches[0]
+                    return self.register((thread, i), labels)
+                names = {labels[0] for _, labels in matches}
+                if not matches:
+                    # A resumed thread can outlive its recorded step.
+                    names = {labels[0] for _, _, labels in self.steps[thread]}
+                if len(names) == 1:
+                    return self.register((thread, None), (names.pop(), ''))
+                return 0
+            if thread not in self.parents:
+                return 0 if not thread or thread.startswith('workflow:') else 1
+            thread, ts = self.parents[thread]
+        return 0
+
+    def call_execution(self, session, index, ts):
+        # The first copy owns replay and accounting, but any copy may carry the T3 link.
+        primary = session['execution'](ts)
+        copies = session.get('copies', {}).get(index)
+        if not copies:
+            return primary
+        candidates = {primary, *(lookup(ts) for lookup in copies)}
+        linked = {i for i in candidates if i >= 2}
+        if not linked:
+            return max(candidates)
+        exact = {i for i in linked if self.executions[i][1]}
+        if len(exact) == 1:
+            return exact.pop()
+        names = {self.executions[i][0] for i in (exact or linked)}
+        if len(names) == 1:
+            name = names.pop()
+            return self.register((None, name), (name, ''))
+        return 0
+
+    def register(self, key, labels):
+        if key not in self.ids:
+            self.ids[key] = len(self.executions)
+            self.executions.append(list(labels))
+        return self.ids[key]
+
+    def bind(self, session, path, is_sub):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if is_sub:
+            stem = os.path.basename(path.split(os.sep + 'subagents' + os.sep)[0])
+        if session['src'] == 'codex' and stem.startswith('rollout-'):
+            stem = stem[-36:]
+        session['workflows'] = self
+        key = (session['src'], stem)
+        if session.get('native_parent'):
+            parent, created = session['native_parent']
+            self.native_parents[key] = (('codex', parent), created)
+        if is_sub:
+            created = next((e[1] for e in session['events'] if e[0] == 'C' and e[1] is not None), None)
+            session['execution'] = lambda ts: self.locate(key, created)
+        else:
+            session['execution'] = lambda ts: self.locate(key, ts)
+
+
+def workflow_index(args):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    path = getattr(args, 't3_db', None)
+    if path is None:
+        if (args.claude_root, args.codex_root) != (CLAUDE_ROOT, CODEX_ROOT):
+            return None
+        path = '~/.t3/userdata/statev2.sqlite'
+        if not os.path.isfile(os.path.expanduser(path)):
+            return None
+    if not path:
+        return None
+    try:
+        uri = Path(path).expanduser().resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            db.execute('BEGIN')
+            return WorkflowIndex(db)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        if getattr(args, 't3_db', None):
+            raise SystemExit('Cannot read T3 workflow data: %s' % exc) from exc
+        print('Workflow breakdown unavailable: %s' % exc, file=sys.stderr)
+        return None
+
+
 class Days:
     """Local calendar days first..last. A call at ts belongs to the day it falls on if start_ts <= ts < end_ts."""
 
@@ -2682,7 +2823,8 @@ def attribute(session, ratios, windows, acc, recon, counters, basis, fits=None, 
     # bpend also counts the occurrences whose unique tokens the next call credits: {leaf: {bin: [tokens, n]}}.
     bctx, bnew, bpend = {}, {}, {}
     pbins, pfresh = {}, False   # prompt prefix sections: {path: {bin: [tokens, sections]}}
-    for ev in session['events']:
+    duplicates = session.get('duplicates', ())
+    for index, ev in enumerate(session['events']):
         k = ev[0]
         if k == 'B':
             path, chars, fixed, b = ev[1:5]
@@ -2729,7 +2871,8 @@ def attribute(session, ratios, windows, acc, recon, counters, basis, fits=None, 
                 basis[path].add(B_EST)
         elif k == 'C':
             _, ts, model, C, cr, cw5, cw1, out, reas, outs, src = ev
-            ris = window_hits(windows, ts)
+            # Replay copied history for context, but account for the original call only once.
+            ris = [] if index in duplicates else window_hits(windows, ts)
             E = sum(ctx.values())
             P = sum(v for _, v in prefix)
             if fits is not None and C:
@@ -2872,10 +3015,15 @@ def attribute(session, ratios, windows, acc, recon, counters, basis, fits=None, 
                             cell[0] += b
                             cell[1] += u
                             cell[2] += d
+            execution = None
+            if hcall and 'workflows' in session:
+                execution = session['workflows'].call_execution(session, index, ts)
             for q, bins in (hcall or {}).items():
                 for ri in ris:
                     hc = hacc.setdefault((q, ri, model, role), {})
                     for hb, x in bins.items():
+                        if execution is not None:
+                            hb = (hb, execution)
                         c = hc.get(hb)
                         if c is None:
                             hc[hb] = list(x)
@@ -2946,7 +3094,7 @@ def recon_add(recon, ris, model, n):
 
 
 # ---------------------------------------------------------------- tree building
-def build_tree(acc, model_ids, role_ids, basis, top_files=FILE_TOP_N, top_cmds=CMD_TOP_N, hacc=None):
+def build_tree(acc, model_ids, role_ids, basis, top_files=FILE_TOP_N, top_cmds=CMD_TOP_N, hacc=None, workflows=False):
     """The drill-down tree. A leaf's 'v' lists cells with metrics or occurrences as [day, model, role, billed, unique, usd].
     With hacc (see attribute), each leaf also gets 'h', the size histogram of each 'v' cell in the same order."""
     mi = {m: i for i, m in enumerate(model_ids)}
@@ -3081,6 +3229,8 @@ def build_tree(acc, model_ids, role_ids, basis, top_files=FILE_TOP_N, top_cmds=C
                     'v': compact(cells, n['h'])}
             if hacc is not None:
                 leaf['h'] = compact_hist(n['h'], cells)
+                if workflows:
+                    split_executions(leaf)
             if len(path) > 1 and is_explicit_group(path[:-1]) and label != SEVERAL_FILES and not label.startswith('Other ('):
                 leaf['xf'] = label
             if len(path) > 1 and is_file_group(path[:-1]) and not label.startswith('Other ('):
@@ -3126,6 +3276,22 @@ def build_tree(acc, model_ids, role_ids, basis, top_files=FILE_TOP_N, top_cmds=C
     def compact(v, h):
         return [[*k, int(v[k][0]), int(round(v[k][1])), round(v[k][2], 4)] for k in kept(v, h)]
 
+    def split_executions(leaf):
+        # Split only after rounding the original cell, preserving its totals and top-N rankings.
+        rows, hist = [], []
+        for row, bins in zip(leaf['v'], leaf['h']):
+            groups = defaultdict(list)
+            for (bucket, execution), *values in bins:
+                groups[execution].append([bucket, *values])
+            if not groups:
+                rows.append([*row, 0])
+                hist.append([])
+            for execution, items in sorted(groups.items()):
+                billed, unique, usd = (sum(x[j] for x in items) for j in (2, 3, 4))
+                rows.append([*row[:3], billed, unique, round(usd, 4), execution])
+                hist.append(items)
+        leaf['v'], leaf['h'] = rows, hist
+
     def compact_hist(h, v):
         """Per compact() cell, [[bin, occurrences, billed, unique, usd], ...]. Unique tokens and dollars are
         rounded (largest remainder) to add up to the cell compact() serializes; billed is exact. A cell with no
@@ -3167,7 +3333,7 @@ def leaf_sums(tree):
             for c in n['children']:
                 walk(c)
             return
-        for d, m, k, b, _, _ in n['v']:
+        for d, m, k, b, *_ in n['v']:
             s[(d, m, k)] += b
     for n in tree:
         walk(n)
@@ -3315,12 +3481,28 @@ def run(args, progress=None):
                 + [last - datetime.timedelta(days=MIN_DAYS - 1)])
     windows = Days(first, last, start_ts, end_ts)
     oracle, oracle_stats = run_oracle(jobs, windows, o_results)
+    workflows = workflow_index(args)
+    seen_calls = {}
     for (src, _p, _s), (sess, st) in zip(jobs, results):
         stats.inc('%s_files' % src)
         for k, v in st.items():
             stats.inc('%s_%s' % (src, k), v)
         if sess and any(e[0] == 'C' for e in sess['events']):
+            if workflows:
+                workflows.bind(sess, _p, _s)
+            duplicates = set()
+            for index, call_id in sess.pop('call_ids').items():
+                key = (src, call_id)
+                if key not in seen_calls:
+                    seen_calls[key] = (sess, index)
+                    continue
+                duplicates.add(index)
+                if workflows:
+                    owner, original = seen_calls[key]
+                    owner.setdefault('copies', {}).setdefault(original, []).append(sess['execution'])
+            sess['duplicates'] = duplicates
             sessions.append(sess)
+    del seen_calls
     t_parse = time.time() - t0
     cal = calibrate(sessions)
     acc, recon, basis, hacc = {}, {}, defaultdict(set), {}
@@ -3337,7 +3519,7 @@ def run(args, progress=None):
     model_ids = [m for m in PRIMARY_MODELS] + [m for m in models_seen if m not in PRIMARY_MODELS]
     role_ids = role_order({k[3] for k in acc} | {k[2] for k in oracle} | {s['role'] for s in sessions})
     tree = build_tree(acc, model_ids, role_ids, basis, args.top_files, getattr(args, 'top_commands', CMD_TOP_N),
-                      hacc)
+                      hacc, workflows is not None)
     sums = leaf_sums(tree)
     by_day = defaultdict(lambda: [0, 0])
     for (d, m), n in recon.items():
@@ -3401,8 +3583,7 @@ def run(args, progress=None):
             'method': 'Separate minimal re-read of every log: usage fields summed per (day, model, role), '
                       'deduplicated by message.id / response_id (token_count: repeated totals skipped).',
             'policy': 'Same role regex and model aliases as the parser. Duplicate call keys across files '
-                      'count once in the oracle but once per file in the parser; a nonzero '
-                      'cross_file_duplicate_keys therefore shows up as a mismatch.',
+                      'count once in sorted file order in both passes.',
             **oracle_stats,
             'rows': oracle_rows,
             'mismatches': oracle_bad,
@@ -3418,6 +3599,8 @@ def run(args, progress=None):
         'roles': [{'id': r, 'label': role_label(r)} for r in role_ids],
         'tree': tree,
     }
+    if workflows:
+        data["executions"] = workflows.executions
     return data
 
 
@@ -3443,6 +3626,7 @@ def main(argv=None, progress=None):
     ap.add_argument('--end', default=None, help='calls at or after this ISO time are left out (default: now)')
     ap.add_argument('--lookback', type=int, default=None,
                     help='read only the last N local calendar days up to --end (default: all history)')
+    ap.add_argument('--t3-db', help='T3 statev2.sqlite (auto-detected for default roots, empty to disable)')
     ap.add_argument('--claude-root', default=CLAUDE_ROOT)
     ap.add_argument('--codex-root', default=CODEX_ROOT)
     ap.add_argument('--jobs', type=int, default=0, help='parser processes (default: min(8, CPUs))')

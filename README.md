@@ -2,6 +2,12 @@
 
 A local dashboard of Claude Code and Codex token use and API-rate cost over all the history in your session logs. `token-analysis` reads the session logs on this Mac, shows its progress in the terminal, writes a drill-down stacked-bar chart, and opens it in your default browser. The outputs hold aggregate numbers and labels only, never message text or file contents.
 
+## Workflow usage
+
+Choose **Workflows** to compare T3 workflows, then select one to rank its agent steps by share. Select a step to see how often it ran at each size and how much usage came from those executions. Select a token category beneath it to inspect individual context items. **Exact step names** separates numbered iterations such as `ci-fix-1` and `ci-fix-2`.
+
+The view appears when the collector matches local calls to T3 workflows. It reads `~/.t3/userdata/statev2.sqlite` read-only and includes workflow and step names in the local output. Use `--t3-db PATH` for another database or `--t3-db ''` to disable this. Custom log roots require an explicit database path. See [attribution details](collector/README.md#workflow-attribution) for coverage limits.
+
 ## Quick start
 
 Build the executable once:

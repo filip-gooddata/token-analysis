@@ -2776,5 +2776,75 @@ class AgentMessages(unittest.TestCase):
     def test_agent_messages_sit_after_user_messages(self):
         self.assertEqual(c.TOP_ORDER.index(c.AGENTMSG), c.TOP_ORDER.index(c.USER) + 1)
 
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.db = os.path.join(self.tmp, 'state.sqlite')
+        db = sqlite3.connect(self.db)
+        db.executescript("""
+            CREATE TABLE workflow_runs(run_id, workflow);
+            CREATE TABLE workflow_steps(run_id, thread_id, name, started_at, ended_at, status, kind, environment_id);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id, payload_json, created_at);
+            CREATE TABLE orchestration_v2_projection_provider_threads(thread_id, provider, payload_json);
+            INSERT INTO workflow_runs VALUES ('secret-run', 'check');
+        """)
+        for thread, native, provider in [('workflow:w', 'a', 'claudeAgent'), ('child', 'b', 'codex'),
+                                         ('manual', 'c', 'claudeAgent')]:
+            db.execute('INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?)',
+                       (thread, provider, json.dumps({'nativeThreadRef': {'nativeId': native}})))
+        lineage = {'parentThreadId': 'workflow:w', 'relationshipToParent': 'subagent'}
+        db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?)',
+                   ('child', json.dumps({'lineage': lineage}), ts(3)))
+        for i in (1, 2):
+            db.execute("INSERT INTO workflow_steps VALUES ('secret-run','workflow:w',?,?,?,'completed','agent',NULL)",
+                       ('review-%d' % i, ts(6 - 2*i), ts(4 - 2*i)))
+        db.commit()
+        self.index = c.WorkflowIndex(db)
+        db.close()
+
+    def test_intervals_delegates_and_ambiguous_matches(self):
+        idx = self.index
+        first = idx.locate(('claude', 'a'), END_TS - 10800)
+        self.assertEqual(idx.executions[first], ['check', 'review-1'])
+        self.assertEqual(idx.locate(('codex', 'b'), END_TS - 1), first)
+        resumed = idx.locate(('claude', 'a'), END_TS + 5)
+        self.assertEqual(idx.executions[resumed], ['check', ''])
+        idx.parents['child'] = ('workflow:w', END_TS + 1)
+        self.assertEqual(idx.locate(('codex', 'b'), END_TS + 5), resumed)
+        self.assertEqual(idx.locate(('claude', 'c'), END_TS), 1)
+        self.assertEqual(idx.locate(('claude', 'missing'), END_TS), 0)
+        idx.steps['workflow:w'].append((END_TS - 10801, None, ('check', 'other')))
+        self.assertEqual(idx.executions[idx.locate(('claude', 'a'), END_TS - 10800)], ['check', ''])
+
+    def test_unlinked_copy_sorts_before_workflow_session(self):
+        call = claude_asst('one', 3, 100, 50, 0, 10)
+        files = {'0.jsonl': [call], 'a.jsonl': [call], 'c.jsonl': [call]}
+        rc, data = run_e2e(self.tmp, claude=files, extra=('--t3-db', self.db))
+        self.assertEqual(rc, 0)
+        rows = [r for leaf in hist_leaves(data['tree']) for r in leaf['v']]
+        self.assertEqual(sum(r[3] for r in rows), 160)
+        self.assertEqual({tuple(data['executions'][r[6]]) for r in rows}, {('check', 'review-1')})
+
+    def test_reused_thread_and_copied_history(self):
+        first = claude_asst('one', 3, 100, 50, 0, 10)
+        files = {'a.jsonl': [claude_user('hello', 4), first, claude_asst('two', 2, 200, 80, 0, 20)],
+                 'c.jsonl': [first, claude_asst('third', 1, 30, 0, 0, 5)]}
+        rc, data = run_e2e(self.tmp, claude=files, extra=('--t3-db', self.db))
+        self.assertEqual(rc, 0)
+        self.assertNotIn('secret-run', json.dumps(data))
+        self.assertEqual(data['meta']['oracle']['cross_file_duplicate_keys'], 1)
+        totals = defaultdict(int)
+        for leaf in hist_leaves(data['tree']):
+            for row, bins in zip(leaf['v'], leaf['h']):
+                totals[row[6]] += row[3]
+                for i in range(3):
+                    self.assertAlmostEqual(row[3+i], sum(b[2+i] for b in bins))
+        self.assertEqual(data['executions'][2:], [['check', 'review-1'], ['check', 'review-2']])
+        self.assertEqual(totals, {1: 35, 2: 160, 3: 300})
+
+
 if __name__ == '__main__':
     unittest.main()

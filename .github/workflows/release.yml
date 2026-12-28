@@ -71,6 +71,7 @@ jobs:
         run: |
           python -I collector/test_collect.py
           python -I collector/test_token_analysis.py
+          python -I collector/test_template.py
       - name: Build
         env:
           PYTHON: python
